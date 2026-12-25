@@ -1,12 +1,17 @@
 /**
- * Turns uncompressed DICOM pixel data into GPU-friendly planes.
+ * Turns DICOM pixel data into GPU-friendly planes. Compressed frames are decoded first (see
+ * codecs/), so everything below works on raw little-endian samples.
  *
  * Grayscale stored values (8 or 16 bit, signed or unsigned) are shifted by a constant for
  * their bit depth so they fit in 0..65535, then split into a high-byte and low-byte plane.
  * Each plane becomes an Alpha_8 Skia image; alpha is never colour-managed, so the
  * shader can rebuild the exact integer and do rescale + window/level on the GPU.
  */
+import { decompress } from './codecs';
+
 export interface PixelMeta {
+  /** How the frame's bytes are encoded; missing means raw little endian. */
+  transferSyntax?: string;
   rows: number;
   columns: number;
   bitsAllocated: number;
@@ -61,6 +66,11 @@ export function frameByteLength(m: PixelMeta): number {
 }
 
 export function decodeFrame(bytes: Uint8Array, m: PixelMeta): DecodedFrame {
+  const raw = decompress(bytes, m.transferSyntax, m);
+  if (raw) {
+    bytes = raw.bytes;
+    m = { ...m, photometric: raw.photometric, planarConfiguration: raw.planarConfiguration ?? m.planarConfiguration };
+  }
   if (m.samplesPerPixel === 1) return decodeGray(bytes, m);
   if (m.samplesPerPixel === 3 && m.bitsAllocated === 8) return decodeColor(bytes, m);
   throw new Error(

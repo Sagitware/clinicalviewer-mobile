@@ -78,7 +78,7 @@ export function LibraryScreen({ onOpenStudy, onSwitchLocation, onOpenFiles, onSe
           studies && studies.length > 0 ? (
             <Button
               label="Clear all"
-              onPress={() => confirm('Delete all stored studies?', 'This removes every saved image from this device.', clearLibrary)}
+              onPress={() => confirm('Delete all stored studies?', 'This removes every saved image, and the measurements saved on them, from this device.', clearLibrary)}
             />
           ) : undefined
         }
@@ -102,7 +102,7 @@ export function LibraryScreen({ onOpenStudy, onSwitchLocation, onOpenFiles, onSe
             accessibilityRole="button"
             onPress={() => onOpenStudy(item)}
             onLongPress={() =>
-              confirm('Delete this study?', `${item.patientName} will be removed from this device.`, () =>
+              confirm('Delete this study?', `${item.patientName} and its saved measurements will be removed from this device.`, () =>
                 deleteStudy(item.studyUid),
               )
             }

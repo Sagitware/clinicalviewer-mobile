@@ -4,10 +4,12 @@
  */
 import { fetch } from 'expo/fetch';
 import { Tag, formatDate, formatPersonName, getNumber, getString, getStrings, type DicomJson } from './dicomJson';
+import { canDecode, syntaxForMediaType, syntaxName } from './codecs';
 import type { ServerConfig } from './settings';
 import type { DecodedFrame } from './pixels';
 import { openRemoteSeries, remoteMiddleImage, type SliceSource } from './sources';
 import type { StudyServer } from './studyServer';
+import { describeTimeout } from './timeouts';
 
 export interface StudySummary {
   studyUID: string;
@@ -28,11 +30,10 @@ export interface SeriesSummary {
   instanceCount?: number;
 }
 
-/** Explicit VR Little Endian: the server transcodes compressed frames for us. */
+/** Explicit VR Little Endian, asked for first: servers that transcode then do the decoding. */
 const UNCOMPRESSED_FRAME =
   'multipart/related; type="application/octet-stream"; transfer-syntax=1.2.840.10008.1.2.1';
 const ANY_FRAME = 'multipart/related; type="application/octet-stream"; transfer-syntax=*';
-const UNCOMPRESSED_SYNTAXES = ['1.2.840.10008.1.2', '1.2.840.10008.1.2.1'];
 
 export class DicomwebClient implements StudyServer {
   private readonly base: string;
@@ -100,8 +101,11 @@ export class DicomwebClient implements StudyServer {
     return this.json<DicomJson[]>(`/studies/${studyUID}/series/${seriesUID}/metadata`);
   }
 
-  /** Returns raw, uncompressed little-endian pixel bytes for one frame (1-based). */
-  async frame(studyUID: string, seriesUID: string, sopUID: string, frame: number): Promise<Uint8Array> {
+  /**
+   * Fetches one frame (1-based). Uncompressed is asked for first, so servers that transcode do the
+   * work; otherwise the frame comes as stored, and `syntax` says how to decode it.
+   */
+  async frame(studyUID: string, seriesUID: string, sopUID: string, frame: number): Promise<{ bytes: Uint8Array; syntax?: string }> {
     const path = `/studies/${studyUID}/series/${seriesUID}/instances/${sopUID}/frames/${frame}`;
     let res = await this.request(path, UNCOMPRESSED_FRAME);
     if (res.status === 406 || res.status === 400) res = await this.request(path, ANY_FRAME);
@@ -110,17 +114,31 @@ export class DicomwebClient implements StudyServer {
     const contentType = res.headers.get('content-type') ?? '';
     const body = new Uint8Array(await res.arrayBuffer());
     const part = extractFirstPart(body, contentType);
-    const syntax = /transfer-syntax=([\d.]+)/i.exec(part.contentType || contentType)?.[1];
-    if (syntax && !UNCOMPRESSED_SYNTAXES.includes(syntax)) {
-      throw new Error(
-        `The server sent compressed pixels (${syntax}). Enable transcoding on the DICOMweb server; see SETUP.md.`,
-      );
+    const type = part.contentType || contentType;
+    const syntax = /transfer-syntax=([\d.]+)/i.exec(type)?.[1] ?? syntaxForMediaType(type, part.body);
+    if (syntax && !canDecode(syntax)) {
+      throw new Error(`The server sent ${syntaxName(syntax)} pixels, which this app can't decode. Enable transcoding on the DICOMweb server; see SETUP.md.`);
     }
-    return part.body;
+    return { bytes: part.body, syntax };
   }
 
-  async ping(): Promise<void> {
-    await this.json<DicomJson[]>('/studies?limit=1');
+  async ping(timeoutMs?: number): Promise<void> {
+    if (timeoutMs == null) {
+      await this.json<DicomJson[]>('/studies?limit=1');
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      await this.json<DicomJson[]>('/studies?limit=1', controller.signal);
+    } catch (e) {
+      if (controller.signal.aborted) {
+        throw new Error(`${this.host} did not answer within ${describeTimeout(timeoutMs)}. Check the address and that this device is on the same network.`);
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private headers(accept: string): Record<string, string> {
@@ -129,14 +147,14 @@ export class DicomwebClient implements StudyServer {
     return h;
   }
 
-  private request(path: string, accept: string) {
-    return fetch(`${this.base}${path}`, { headers: this.headers(accept) });
+  private request(path: string, accept: string, signal?: AbortSignal) {
+    return fetch(`${this.base}${path}`, { headers: this.headers(accept), signal });
   }
 
-  private async json<T>(path: string): Promise<T> {
+  private async json<T>(path: string, signal?: AbortSignal): Promise<T> {
     let res;
     try {
-      res = await this.request(path, 'application/dicom+json');
+      res = await this.request(path, 'application/dicom+json', signal);
     } catch {
       throw new Error(`Cannot reach ${this.host}. Check the server address and that this device is on the same network.`);
     }

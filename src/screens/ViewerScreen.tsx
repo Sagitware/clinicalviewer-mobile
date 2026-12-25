@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Slider from '@react-native-community/slider';
+import * as Crypto from 'expo-crypto';
 import { useAnimatedReaction } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -8,6 +9,7 @@ import { DicomViewport, fitView, useViewState, type Tool } from '../components/D
 import { MeasureMenu } from '../components/MeasureMenu';
 import { TextPrompt } from '../components/TextPrompt';
 import { FrameCache } from '../lib/frameCache';
+import { loadAnnotations, saveAnnotations, type SavedAnnotations } from '../lib/localDb';
 import {
   ellipseStats,
   TOOL_LABELS,
@@ -19,7 +21,7 @@ import {
 import { WindowMenu } from '../components/WindowMenu';
 import { readModalityValues, type LoadedFrame } from '../lib/skiaFrames';
 import type { SliceSource } from '../lib/sources';
-import { stackGeometry } from '../lib/volume';
+import { directionLetters, stackGeometry } from '../lib/volume';
 import { CT_PRESETS, NO_PRESETS, type WindowSetting } from '../lib/windowPresets';
 import { colors, space, type } from '../theme';
 import { MprScreen } from './MprScreen';
@@ -45,6 +47,26 @@ const isMeasureTool = (t: Tool): t is MeasureTool => t in TOOL_LABELS;
 function measured(ann: Annotation, f: LoadedFrame | null): Annotation {
   if (ann.kind !== 'ellipse' || f?.kind !== 'gray') return ann;
   return { ...ann, stats: ellipseStats(ann.a, ann.b, f.width, f.height, (x, y, w, h) => readModalityValues(f, x, y, w, h)) };
+}
+
+/** Saves this long after the last change, so a drag writes once rather than on every edit. */
+const SAVE_DELAY_MS = 400;
+
+/** Patient direction at each edge of a slice, from its ImageOrientationPatient; null without one. */
+function edgeLetters(o: number[] | undefined) {
+  if (o?.length !== 6 || o.some((v) => !Number.isFinite(v))) return null;
+  const row = o.slice(0, 3); // towards the right of the image
+  const col = o.slice(3, 6); // towards the bottom
+  const neg = (v: number[]) => v.map((x) => -x);
+  const edges = { left: directionLetters(neg(row)), right: directionLetters(row), top: directionLetters(neg(col)), bottom: directionLetters(col) };
+  return edges.left || edges.top ? edges : null;
+}
+
+/** Annotations by slice index, back to slice keys for saving, plus saved ones for slices not in this source. */
+function toSaved(byIndex: Map<number, Annotation[]>, keys: string[], others: SavedAnnotations): SavedAnnotations {
+  const out: SavedAnnotations = { ...others };
+  for (const [i, list] of byIndex) if (keys[i] && list.length) out[keys[i]] = list;
+  return out;
 }
 
 interface Props {
@@ -78,7 +100,14 @@ export function ViewerScreen({ source, backLabel, onBack }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [labeling, setLabeling] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const nextId = useRef(1);
+  const ids = source.ids;
+  // Saved annotations are written only once the saved set has been read, so an early edit can't
+  // replace what is on the device. If reading fails, nothing is written.
+  const annotationsReady = useRef(false);
+  // Saved annotations whose slice isn't in this source (for example, a series opened from part of
+  // its files): kept as they are when saving.
+  const otherSlices = useRef<SavedAnnotations>({});
+  const pendingSave = useRef<(() => void) | null>(null);
   // Set while the MPR view is open on top of this one: the slice and window it starts from.
   const [mpr, setMpr] = useState<{ slice: number; window: WindowSetting; defaultWindow: WindowSetting } | null>(null);
   const mprProblem = useMemo(() => {
@@ -175,10 +204,54 @@ export function ViewerScreen({ source, backLabel, onBack }: Props) {
     });
   }, []);
 
+  // Bring back annotations saved on this series earlier, merged with anything drawn meanwhile.
+  useEffect(() => {
+    if (!ids) return;
+    let cancelled = false;
+    loadAnnotations(ids.series).then(
+      (saved) => {
+        if (cancelled) return;
+        const keyIndex = new Map(ids.slices.map((k, i) => [k, i]));
+        const byIndex = new Map<number, Annotation[]>();
+        const others: SavedAnnotations = {};
+        for (const [key, list] of Object.entries(saved)) {
+          const i = keyIndex.get(key);
+          if (i == null) others[key] = list;
+          else byIndex.set(i, list);
+        }
+        otherSlices.current = others;
+        annotationsReady.current = true;
+        setAnnotations((drawn) => {
+          const next = new Map(byIndex);
+          for (const [i, list] of drawn) next.set(i, [...(next.get(i) ?? []), ...list]);
+          return next;
+        });
+      },
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [ids]);
+
+  // Save shortly after each change, and straight away when leaving with a change unsaved.
+  useEffect(() => {
+    if (!ids || !annotationsReady.current) return;
+    const run = () => {
+      pendingSave.current = null;
+      saveAnnotations(ids.study, ids.series, toSaved(annotations, ids.slices, otherSlices.current)).catch(() => undefined);
+    };
+    pendingSave.current = run;
+    const timer = setTimeout(run, SAVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [annotations, ids]);
+  useEffect(() => () => pendingSave.current?.(), []);
+
   const onDraw = useCallback(
     (drawn: NewAnnotation) => {
       const { frame: f, shownIndex: slice } = latest.current;
-      const id = String(nextId.current++);
+      // Unique across sessions, since saved annotations come back alongside new ones.
+      const id = Crypto.randomUUID();
       const ann = measured({ ...drawn, id } as Annotation, f);
       updateSlice(slice, (list) => [...list, ann]);
       if (ann.kind === 'arrow') setLabeling(id);
@@ -198,6 +271,8 @@ export function ViewerScreen({ source, backLabel, onBack }: Props) {
     updateSlice(shownIndex, (list) => list.map((a) => (a.id === id && a.kind === 'arrow' ? { ...a, text } : a)));
 
   const shownAnnotations = annotations.get(shownIndex) ?? [];
+  const sliceOrientation = source.geometry?.[shownIndex]?.orientation;
+  const edges = useMemo(() => edgeLetters(sliceOrientation), [sliceOrientation]);
   // Only annotations on the image shown can be selected; changing slice drops the selection.
   const selected = shownAnnotations.find((a) => a.id === selectedId) ?? null;
   const measureTool = isMeasureTool(tool) ? tool : null;
@@ -270,11 +345,13 @@ export function ViewerScreen({ source, backLabel, onBack }: Props) {
 
           <View style={styles.overlay} pointerEvents="none">
             <View style={[styles.overlayRow, styles.rowTop]}>
-              <View>
-                <Text style={styles.overlayText}>{source.patientName}</Text>
+              <View style={styles.topBlock}>
+                <Text style={styles.overlayText} numberOfLines={1}>
+                  {source.patientName}
+                </Text>
                 <Text style={styles.overlayText}>{source.studyDate}</Text>
               </View>
-              <View style={styles.alignEnd}>
+              <View style={[styles.alignEnd, styles.topBlock]}>
                 <Text style={styles.overlayText}>{source.modality}</Text>
                 <Text style={styles.overlayText} numberOfLines={1}>
                   {source.seriesDescription}
@@ -295,6 +372,19 @@ export function ViewerScreen({ source, backLabel, onBack }: Props) {
               <Text style={styles.overlayText}>{readout.zoom}%</Text>
             </View>
           </View>
+
+          {edges && frame ? (
+            <View
+              style={styles.edges}
+              pointerEvents="none"
+              accessibilityLabel={`Orientation: left ${edges.left}, right ${edges.right}, top ${edges.top}, bottom ${edges.bottom}`}
+            >
+              <Text style={[styles.edgeText, styles.edgeTop]}>{edges.top}</Text>
+              <Text style={[styles.edgeText, styles.edgeBottom]}>{edges.bottom}</Text>
+              <Text style={[styles.edgeText, styles.edgeLeft]}>{edges.left}</Text>
+              <Text style={[styles.edgeText, styles.edgeRight]}>{edges.right}</Text>
+            </View>
+          ) : null}
 
           {selected ? (
             <View style={styles.hint} pointerEvents="box-none">
@@ -497,6 +587,21 @@ const styles = StyleSheet.create({
   br: { bottom: space(2), right: space(2) },
   overlayRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end', gap: space(4) },
   alignEnd: { alignItems: 'flex-end', flexShrink: 1 },
+  // Leaves the middle of the top edge for the orientation letter.
+  topBlock: { maxWidth: '40%' },
+  edges: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 },
+  edgeText: {
+    position: 'absolute',
+    color: colors.overlay,
+    fontSize: type.body,
+    fontWeight: '700',
+    textShadowColor: '#000',
+    textShadowRadius: 3,
+  },
+  edgeTop: { top: space(2), left: 0, right: 0, textAlign: 'center' },
+  edgeBottom: { bottom: space(2), left: 0, right: 0, textAlign: 'center' },
+  edgeLeft: { left: space(2), top: '50%', marginTop: -10 },
+  edgeRight: { right: space(2), top: '50%', marginTop: -10 },
   overlayText: {
     color: colors.overlay,
     fontSize: type.small,

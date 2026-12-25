@@ -13,8 +13,11 @@ export interface StudyServer {
   openSeries(study: StudySummary, series: SeriesSummary): Promise<SliceSource>;
   /** The image in the middle of the series, fetched on its own, for the series list thumbnail. */
   middleImage(study: StudySummary, series: SeriesSummary): Promise<DecodedFrame>;
-  /** Throws with a readable message when the server can't be reached or refuses. */
-  ping(): Promise<void>;
+  /**
+   * Throws with a readable message when the server can't be reached or refuses. With
+   * `timeoutMs`, also gives up (and closes the connection) once that much time has passed.
+   */
+  ping(timeoutMs?: number): Promise<void>;
 }
 
 export function createStudyServer(cfg: ServerConfig): StudyServer {

@@ -169,12 +169,16 @@ export class ScuAssociation {
   async associate(opts: AssociateOptions): Promise<void> {
     const contexts = new Writer();
     const roles = new Writer();
+    const roleSent = new Set<string>();
+    if (opts.contexts.length > MAX_CONTEXTS) throw new DimseError(`Too many presentation contexts (${opts.contexts.length}).`);
     opts.contexts.forEach((c, i) => {
       const id = i * 2 + 1;
       this.proposed.set(id, c.abstractSyntax);
       const syntaxes = c.transferSyntaxes.map((ts) => item(0x40, Array.from(ts, (ch) => ch.charCodeAt(0))));
       contexts.bytes(item(0x20, concat([new Uint8Array([id, 0, 0, 0]), item(0x30, Array.from(c.abstractSyntax, (ch) => ch.charCodeAt(0))), ...syntaxes])));
-      if (c.scpRole) {
+      // One role selection per SOP class, however many contexts propose it.
+      if (c.scpRole && !roleSent.has(c.abstractSyntax)) {
+        roleSent.add(c.abstractSyntax);
         roles.bytes(item(0x54, new Writer().u16(c.abstractSyntax.length).text(c.abstractSyntax).u8(0).u8(1).done()));
       }
     });
@@ -464,8 +468,66 @@ export class ScuAssociation {
 
 /** Every SCP must accept Implicit VR Little Endian, so queries are always encoded in it. */
 export const QUERY_SYNTAXES = [IMPLICIT_LE];
-/** Uncompressed only: the viewer decodes these, so the PACS has to transcode anything else. */
+/** Uncompressed images: always offered, for every storage class. */
 export const IMAGE_SYNTAXES = [EXPLICIT_LE, IMPLICIT_LE];
+
+/**
+ * Compressed syntaxes the viewer decodes, most common first. Each gets its own presentation
+ * context, because the server accepts only one syntax per context and must then send each image
+ * in that syntax: a context per syntax lets it send images as stored, without transcoding.
+ */
+const COMPRESSED_IMAGE_SYNTAXES = [
+  '1.2.840.10008.1.2.4.70', // JPEG Lossless SV1
+  '1.2.840.10008.1.2.4.50', // JPEG Baseline
+  '1.2.840.10008.1.2.4.90', // JPEG 2000 Lossless
+  '1.2.840.10008.1.2.4.91', // JPEG 2000
+  '1.2.840.10008.1.2.5', // RLE
+  '1.2.840.10008.1.2.4.80', // JPEG-LS Lossless
+  '1.2.840.10008.1.2.4.81', // JPEG-LS Near-lossless
+  '1.2.840.10008.1.2.4.57', // JPEG Lossless
+  '1.2.840.10008.1.2.4.51', // JPEG Extended (8-bit only)
+];
+
+const S = '1.2.840.10008.5.1.4.1.1.';
+/** Storage classes each modality usually uses, so their compressed contexts are offered first. */
+const CLASSES_BY_MODALITY: Record<string, string[]> = {
+  CT: [`${S}2`, `${S}2.1`],
+  MR: [`${S}4`, `${S}4.1`],
+  CR: [`${S}1`],
+  DX: [`${S}1.1`, `${S}1.1.1`],
+  MG: [`${S}1.2`, `${S}1.2.1`],
+  IO: [`${S}1.3`, `${S}1.3.1`],
+  US: [`${S}6.1`, `${S}3.1`],
+  XA: [`${S}12.1`, `${S}12.1.1`],
+  RF: [`${S}12.2`, `${S}12.2.1`],
+  NM: [`${S}20`],
+  PT: [`${S}128`, `${S}130`],
+  RTIMAGE: [`${S}481.1`],
+  OP: [`${S}77.1.5.1`],
+  XC: [`${S}77.1.4`],
+  GM: [`${S}77.1.4`],
+};
+
+/** Presentation contexts are numbered with odd bytes, so an association has at most 128. */
+const MAX_CONTEXTS = 128;
+
+/**
+ * Storage contexts for a C-GET (this app as Storage SCP): uncompressed for every image class,
+ * then one context per compressed syntax, for the series' modality first (plus secondary
+ * capture), then the other classes while room remains. `reserved` contexts are kept free.
+ */
+export function imageContexts(modality: string | undefined, reserved: number): ProposedContext[] {
+  const contexts: ProposedContext[] = IMAGE_STORAGE_CLASSES.map((c) => ({ abstractSyntax: c, transferSyntaxes: IMAGE_SYNTAXES, scpRole: true }));
+  const first = [...(CLASSES_BY_MODALITY[(modality ?? '').trim().toUpperCase()] ?? []), `${S}7`];
+  const order = [...new Set([...first, ...IMAGE_STORAGE_CLASSES])];
+  for (const c of order) {
+    for (const ts of COMPRESSED_IMAGE_SYNTAXES) {
+      if (contexts.length + reserved >= MAX_CONTEXTS) return contexts;
+      contexts.push({ abstractSyntax: c, transferSyntaxes: [ts], scpRole: true });
+    }
+  }
+  return contexts;
+}
 
 function requestCommand(sopClass: string, field: number, id: number) {
   return [

@@ -8,8 +8,25 @@ export const VERIFICATION = '1.2.840.10008.1.1';
 const STORAGE_PREFIX = '1.2.840.10008.5.1.4.1.1.';
 export const IMPLICIT_LE = '1.2.840.10008.1.2';
 export const EXPLICIT_LE = '1.2.840.10008.1.2.1';
-/** Uncompressed syntaxes only: the viewer displays these, and every SCU must offer Implicit VR LE. */
-const SUPPORTED_SYNTAXES = [EXPLICIT_LE, IMPLICIT_LE];
+/**
+ * Syntaxes accepted for received images, in order of preference: uncompressed first (when a
+ * sender offers both, it does the decoding), then every compressed syntax the viewer decodes.
+ */
+const SUPPORTED_SYNTAXES = [
+  EXPLICIT_LE,
+  IMPLICIT_LE,
+  '1.2.840.10008.1.2.4.70',
+  '1.2.840.10008.1.2.4.57',
+  '1.2.840.10008.1.2.4.80',
+  '1.2.840.10008.1.2.4.81',
+  '1.2.840.10008.1.2.4.90',
+  '1.2.840.10008.1.2.4.91',
+  '1.2.840.10008.1.2.4.50',
+  '1.2.840.10008.1.2.4.51',
+  '1.2.840.10008.1.2.5',
+  '1.2.840.10008.1.2.1.99',
+  '1.2.840.10008.1.2.2',
+];
 export const APP_CONTEXT = '1.2.840.10008.3.1.1.1';
 export const IMPLEMENTATION_UID = '1.2.826.0.1.3680043.8.498.1';
 export const IMPLEMENTATION_VERSION = 'CLINICALVIEW';

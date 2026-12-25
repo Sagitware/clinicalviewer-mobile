@@ -8,12 +8,11 @@ import type { SeriesSummary, StudySummary } from './dicomClient';
 import { formatDate, formatPersonName } from './dicomJson';
 import { IMPLICIT_LE, VERIFICATION } from './dicomScpProtocol';
 import {
-  IMAGE_STORAGE_CLASSES,
-  IMAGE_SYNTAXES,
   QUERY_SYNTAXES,
   STUDY_ROOT_FIND,
   STUDY_ROOT_GET,
   ScuAssociation,
+  imageContexts,
   type ProposedContext,
   type QueryKey,
 } from './dicomScu';
@@ -22,6 +21,7 @@ import type { DecodedFrame } from './pixels';
 import { importDicomBuffers, type SliceSource } from './sources';
 import { middleIndex } from './thumbnail';
 import type { StudyServer } from './studyServer';
+import { describeTimeout } from './timeouts';
 
 /** No bytes from the server for this long (including connecting) ends the operation. */
 const IDLE_TIMEOUT_MS = 30_000;
@@ -53,8 +53,8 @@ export class DimseClient implements StudyServer {
     return `${this.cfg.calledAe}@${this.cfg.host}:${this.cfg.port}`;
   }
 
-  async ping(): Promise<void> {
-    await this.run([{ abstractSyntax: VERIFICATION, transferSyntaxes: QUERY_SYNTAXES }], (a) => a.echo());
+  async ping(timeoutMs?: number): Promise<void> {
+    await this.run([{ abstractSyntax: VERIFICATION, transferSyntaxes: QUERY_SYNTAXES }], (a) => a.echo(), timeoutMs);
   }
 
   async searchStudies(query: { patientName?: string; limit?: number } = {}): Promise<StudySummary[]> {
@@ -120,7 +120,7 @@ export class DimseClient implements StudyServer {
   async openSeries(study: StudySummary, series: SeriesSummary): Promise<SliceSource> {
     const contexts: ProposedContext[] = [
       { abstractSyntax: STUDY_ROOT_GET, transferSyntaxes: QUERY_SYNTAXES },
-      ...IMAGE_STORAGE_CLASSES.map((c) => ({ abstractSyntax: c, transferSyntaxes: IMAGE_SYNTAXES, scpRole: true })),
+      ...imageContexts(series.modality, 1),
     ];
     const result = await this.run(contexts, (a) =>
       a.get([
@@ -133,7 +133,7 @@ export class DimseClient implements StudyServer {
       if (result.failed > 0 || result.status === 0xa702) {
         const count = result.failed === 1 ? 'this image' : result.failed > 1 ? `these ${result.failed} images` : 'the images';
         throw new Error(
-          `The server could not send ${count}. They are probably stored compressed: allow the PACS to transcode to uncompressed (Explicit or Implicit VR Little Endian). Non-image objects can't be shown either.`,
+          `The server could not send ${count}. They may be stored in a format this app can't decode (for example HTJ2K or video): allow the PACS to transcode to Explicit VR Little Endian. Non-image objects can't be shown either.`,
         );
       }
       throw new Error('The server sent no images for this series.');
@@ -170,7 +170,7 @@ export class DimseClient implements StudyServer {
 
     const contexts: ProposedContext[] = [
       { abstractSyntax: STUDY_ROOT_GET, transferSyntaxes: QUERY_SYNTAXES },
-      ...IMAGE_STORAGE_CLASSES.map((c) => ({ abstractSyntax: c, transferSyntaxes: IMAGE_SYNTAXES, scpRole: true })),
+      ...imageContexts(series.modality, 1),
     ];
     const result = await this.run(contexts, (a) =>
       a.get([
@@ -187,7 +187,11 @@ export class DimseClient implements StudyServer {
     return source.load(middleIndex(source.count));
   }
 
-  private async run<T>(contexts: ProposedContext[], op: (a: ScuAssociation) => Promise<T>): Promise<T> {
+  /**
+   * Opens an association, runs `op`, and releases it. Gives up after IDLE_TIMEOUT_MS without a
+   * byte from the server, or after `deadlineMs` in total when given.
+   */
+  private async run<T>(contexts: ProposedContext[], op: (a: ScuAssociation) => Promise<T>, deadlineMs?: number): Promise<T> {
     let TcpSocket: typeof TcpSocketType;
     try {
       TcpSocket = (await import('react-native-tcp-socket')).default;
@@ -201,11 +205,13 @@ export class DimseClient implements StudyServer {
       let connected = false;
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
 
       const settle = (error: unknown, value?: T) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearTimeout(deadline);
         if (error) reject(error instanceof Error ? error : new Error(String(error)));
         else resolve(value as T);
       };
@@ -245,6 +251,15 @@ export class DimseClient implements StudyServer {
         }, IDLE_TIMEOUT_MS);
       };
       armTimer();
+      if (deadlineMs != null) {
+        deadline = setTimeout(() => {
+          const message = connected
+            ? `${where} did not answer within ${describeTimeout(deadlineMs)}.`
+            : `Cannot reach ${where} within ${describeTimeout(deadlineMs)}. Check the host, port, and that this device is on the same network.`;
+          assoc.abort(message);
+          settle(new Error(message));
+        }, deadlineMs);
+      }
 
       socket.on('data', (data) => {
         armTimer();

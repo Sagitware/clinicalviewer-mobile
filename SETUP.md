@@ -4,9 +4,25 @@ A React Native (Expo SDK 58) DICOM viewer that reads from the same Orthanc DICOM
 server as the ClinicalView PACS web workstation, and can also open DICOM files stored
 on the phone.
 
+**Version 1.2.0** (`version` in `app.config.ts`; the About dialog shows it).
+
+## What's new in 1.2.0
+
+- **Compressed images:** JPEG Baseline and Extended (8-bit), JPEG Lossless, JPEG-LS,
+  JPEG 2000 and RLE, plus Deflated and Big Endian files, decoded on the phone. Works for local
+  files, the receiver, DIMSE retrieves, and DICOMweb servers that don't transcode. See
+  "Compressed images" below.
+- **Orientation letters** (R/L, A/P, S/I) at each edge of the stack viewer.
+- **Saved measurements and annotations:** kept on the device per series and restored the
+  next time the series is opened.
+- **Connection test timeout:** Test connection gives up after 10 seconds, for DICOMweb and
+  DIMSE servers.
+
 ## What it does
 
-- Study search (QIDO-RS) by patient name, newest first, with modality badges.
+- Data location menu: Local studies, and any number of DICOMweb or traditional DICOM
+  (C-FIND / C-GET) servers. A built-in receiver (C-STORE SCP) stores images sent to the phone.
+- Study search (QIDO-RS or C-FIND) by patient name, newest first, with modality badges.
 - Series list per study with a thumbnail of each series' middle image; tap a series to open it.
 - Stack viewer: slices sorted along the slice normal (ImagePositionPatient /
   ImageOrientationPatient), falling back to InstanceNumber. Multi-frame instances are
@@ -17,8 +33,11 @@ on the phone.
   and pans in every tool, double-tap fits the image.
 - Slice slider, cine (12 fps), invert, smoothing toggle, and one **W/L** button whose menu holds reset and the CT presets
   (soft tissue, lung, bone, brain, angio, liver).
-- Overlay: patient, date, modality, series, image number, W/L, zoom.
+- Overlay: patient, date, modality, series, image number, W/L, zoom, and patient orientation
+  letters (R/L, A/P, S/I) at each edge, from ImageOrientationPatient.
 - Measurements and annotations (top-right menu): length, angle, ellipse ROI, arrow with label.
+  They are saved on the device per series (keyed by SOP Instance UID and frame) and come back
+  the next time that series is opened, from Local studies or any server.
 - MPR (the **MPR** button under the slice slider): axial, coronal and sagittal views of a
   CT or MR stack, linked by a crosshair. Tap or drag in one view to move the other two;
   double-tap a view (or tap its name) to swap it with the main view, and double-tap the
@@ -26,6 +45,8 @@ on the phone.
   whatever the acquisition plane, with patient direction letters on each edge.
 - Import from this device, Google Drive or Dropbox: individual files, whole folders
   (subfolders included) or `.zip` archives. Files are grouped by series.
+- Uncompressed and compressed transfer syntaxes (JPEG, JPEG Lossless, JPEG-LS, JPEG 2000,
+  RLE, Deflated, Big Endian), decoded in JavaScript so they also work in Expo Go.
 - Prefetch of ±24 slices around the current one, LRU cache of 96 frames.
 
 ## Run it
@@ -71,11 +92,10 @@ Typecheck: `npm run typecheck`
 
    If authentication is on, enter the username and password when adding the server.
    CORS is not involved: native apps are not subject to it.
-3. **Compressed studies:** the app requests every frame as Explicit VR Little Endian
-   (`transfer-syntax=1.2.840.10008.1.2.1`). Orthanc transcodes JPEG, JPEG-LS, JPEG 2000
-   and RLE on the fly when that is requested. If you see
-   "The server sent compressed pixels", your Orthanc build or DICOMweb plugin is too old
-   to transcode frames; upgrade it.
+3. **Compressed studies:** the app first asks for each frame as Explicit VR Little Endian
+   (`transfer-syntax=1.2.840.10008.1.2.1`), so a server that transcodes (Orthanc does)
+   does the work. If the server refuses, the frame is fetched as stored and decoded on
+   the phone (see "Compressed images" below).
 
 ## Traditional DICOM servers (C-FIND / C-GET)
 
@@ -89,10 +109,12 @@ title, and this device's AE title (default `FIGDICOM`).
 - **On the PACS:** register this device's AE title and allow it C-FIND and C-GET. For
   Orthanc, either add it to `DicomModalities` or set `"DicomAlwaysAllowFind": true` and
   `"DicomAlwaysAllowGet": true`.
-- **Compressed images:** only uncompressed transfer syntaxes are offered, so the PACS must
-  transcode JPEG, JPEG 2000 and similar. Orthanc does this; some PACS don't, and those
-  images fail with a message saying so.
-- **Test connection** sends a C-ECHO.
+- **Compressed images:** for every image class, uncompressed syntaxes are offered, then a
+  separate presentation context per compressed syntax the app decodes (for the series'
+  modality first, up to DICOM's limit of 128 contexts). The PACS can then send images as
+  stored, without transcoding. Other formats (HTJ2K, video) still need the PACS to transcode.
+- **Test connection** sends a C-ECHO and gives up after 10 seconds (DICOMweb servers get the
+  same limit for their test search).
 - C-MOVE (where the PACS pushes images to the device's receiver) is not supported yet.
 - Needs a development build (it uses `react-native-tcp-socket`); it doesn't work in Expo Go.
 
@@ -230,16 +252,40 @@ Reanimated shared values, so gestures never cross the JS bridge.
 - Frames being viewed live in memory and are dropped when you leave the viewer.
 - Files chosen from this device are copied to the cache by the system picker; the
   app reads them into memory and deletes those copies immediately.
+- Measurements and arrow labels are saved in the same SQLite database, for server
+  studies too. Deleting a stored study, or Clear all, removes the ones on those studies.
 - Server addresses and credentials are persisted separately, in the iOS Keychain or
   Android Keystore via `expo-secure-store`.
 
+## Compressed images
+
+Decoded on the phone, in JavaScript (Hermes has no WebAssembly), for local files, files
+received by the receiver, DIMSE retrieves, and DICOMweb frames the server won't transcode:
+
+| Transfer syntax | UID | Decoder |
+| --- | --- | --- |
+| Implicit / Explicit VR Little Endian | 1.2.840.10008.1.2, .1.2.1 | none needed |
+| Deflated Explicit VR Little Endian | 1.2.840.10008.1.2.1.99 | fflate |
+| Explicit VR Big Endian | 1.2.840.10008.1.2.2 | byte swap |
+| JPEG Baseline / Extended (8-bit) | .1.2.4.50, .1.2.4.51 | jpeg-js |
+| JPEG Lossless (all predictors, 2–16 bit) | .1.2.4.57, .1.2.4.70 | jpeg-lossless-decoder-js (predictor 7 patched) |
+| JPEG-LS Lossless / Near-lossless | .1.2.4.80, .1.2.4.81 | `src/lib/codecs/jpegls.ts` |
+| JPEG 2000 Lossless / lossy | .1.2.4.90, .1.2.4.91 | pdf.js `JpxImage` via the jpeg2000 package, vendored in `src/lib/codecs/jpx` with a full-precision output mode |
+| RLE Lossless | .1.2.5 | `src/lib/codecs/rle.ts` |
+
+Not decoded: 12-bit JPEG Extended, HTJ2K (.1.2.4.201–203), JPEG XL, MPEG/H.264 video, and
+JPEG-LS palette (mapping table) images. They are skipped with the format named.
+
+Decoding runs on the JS thread, frame by frame as slices are shown. Lossless JPEG and
+JPEG-LS are quick; JPEG 2000 is the slowest, so big JPEG 2000 series scroll more slowly
+the first time through.
+
 ## Known limits
 
-- Local files must be uncompressed (Implicit or Explicit VR Little Endian). Compressed
-  files are listed as skipped; send them to Orthanc and open them from Studies.
 - Palette colour, 32-bit and 1-bit images are not rendered.
 - Pixel aspect ratio is assumed square in the stack viewer. Measurements and annotations
-  are kept for the viewing session only, and are not available in MPR.
+  are saved on this device only (not sent to the server or the web workstation), and are
+  not available in MPR.
 - MPR needs a grayscale series whose slices are parallel, evenly spaced, stacked straight
   and share one size and one set of rescale values. Tilted-gantry CT, series with missing
   slices, multi-frame instances and PET series with per-slice rescale are refused with the
@@ -255,6 +301,6 @@ Reanimated shared values, so gestures never cross the JS bridge.
 
 - Cognito sign-in (react-native-app-auth or expo-auth-session) to match Phase 9 RBAC.
 - Read-only display of annotations saved by the web workstation.
-- HTJ2K for AWS HealthImaging: either a native decoder module, or ask Orthanc / a small
-  proxy to transcode, which keeps the app unchanged.
+- HTJ2K for AWS HealthImaging, and faster JPEG 2000: a native decoder module (OpenJPEG /
+  OpenJPH), or ask Orthanc / a small proxy to transcode, which keeps the app unchanged.
 - Oblique MPR planes, measurements in MPR, and MIP / slab thickness.

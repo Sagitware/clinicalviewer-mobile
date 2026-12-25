@@ -4,9 +4,10 @@
  * document directory, so a saved series is opened by the same importer as freshly picked files.
  */
 import { Directory, File, FileMode, Paths } from "expo-file-system";
-import dicomParser from "dicom-parser";
+import { parsePart10 } from "./dicomFile";
 import * as SQLite from "expo-sqlite";
 import type { NamedBytes } from "./archive";
+import type { Annotation } from "./measure";
 import type { DecodedFrame } from "./pixels";
 import { importDicomBuffers, sortSlices, type StoredInstance } from "./sources";
 import { middleIndex } from "./thumbnail";
@@ -81,6 +82,13 @@ function database(): Promise<SQLite.SQLiteDatabase> {
         );
         CREATE INDEX IF NOT EXISTS idx_instances_study ON instances (study_uid);
         CREATE INDEX IF NOT EXISTS idx_instances_series ON instances (series_uid);
+        CREATE TABLE IF NOT EXISTS annotations (
+          series_uid TEXT PRIMARY KEY NOT NULL,
+          study_uid TEXT NOT NULL,
+          data TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_annotations_study ON annotations (study_uid);
       `);
       return db;
     })
@@ -235,7 +243,7 @@ function readStart(file: File, length: number): Uint8Array {
 
 /** Where a stored file sits in its series, from its header alone. */
 function headerRef(bytes: Uint8Array) {
-  const ds = dicomParser.parseDicom(bytes, { untilTag: "x7fe00010" });
+  const ds = parsePart10(bytes, "x7fe00010");
   const split = (tag: string) => ds.string(tag)?.split("\\").map(Number);
   const frames = Number(ds.intString("x00280008") ?? 1) || 1;
   return {
@@ -283,6 +291,44 @@ export async function loadMiddleImage(seriesUid: string): Promise<DecodedFrame> 
   return source.load(middleIndex(source.count));
 }
 
+/** A series' saved annotations: slice key (see SeriesIds) to that slice's annotations. */
+export type SavedAnnotations = Record<string, Annotation[]>;
+
+/**
+ * Annotations saved for a series, on this device. Kept for server studies too, so they come
+ * back the next time the same series is opened, from any location that has it.
+ */
+export async function loadAnnotations(seriesUid: string): Promise<SavedAnnotations> {
+  const db = await database();
+  const row = await db.getFirstAsync<{ data: string }>("SELECT data FROM annotations WHERE series_uid = ?", seriesUid);
+  if (!row) return {};
+  const parsed: unknown = JSON.parse(row.data);
+  const out: SavedAnnotations = {};
+  if (parsed && typeof parsed === "object") {
+    for (const [key, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(list)) out[key] = list.filter((a) => a && typeof a === "object" && "kind" in a && "id" in a) as Annotation[];
+    }
+  }
+  return out;
+}
+
+/** Replaces a series' saved annotations; an empty set removes the row. */
+export async function saveAnnotations(studyUid: string, seriesUid: string, data: SavedAnnotations): Promise<void> {
+  const db = await database();
+  if (Object.keys(data).length === 0) {
+    await db.runAsync("DELETE FROM annotations WHERE series_uid = ?", seriesUid);
+    return;
+  }
+  await db.runAsync(
+    "INSERT OR REPLACE INTO annotations (series_uid, study_uid, data, updated_at) VALUES (?, ?, ?, ?)",
+    seriesUid,
+    studyUid,
+    JSON.stringify(data),
+    Date.now(),
+  );
+}
+
+/** Deletes a stored study's images and its saved annotations. */
 export async function deleteStudy(studyUid: string): Promise<void> {
   const db = await database();
   const rows = await db.getAllAsync<{ file_path: string }>(
@@ -290,12 +336,15 @@ export async function deleteStudy(studyUid: string): Promise<void> {
     studyUid,
   );
   await db.runAsync("DELETE FROM instances WHERE study_uid = ?", studyUid);
+  await db.runAsync("DELETE FROM annotations WHERE study_uid = ?", studyUid);
   rows.forEach((r) => removeFile(r.file_path));
   await db.execAsync("PRAGMA wal_checkpoint(TRUNCATE)");
 }
 
+/** Deletes every stored study, with the annotations saved on them. */
 export async function clearLibrary(): Promise<void> {
   const db = await database();
+  await db.runAsync("DELETE FROM annotations WHERE study_uid IN (SELECT DISTINCT study_uid FROM instances)");
   await db.runAsync("DELETE FROM instances");
   const dir = libraryDir();
   if (dir.exists) dir.delete();

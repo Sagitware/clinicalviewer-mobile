@@ -4,6 +4,7 @@ import { Button } from '../components/Button';
 import { Header } from '../components/Header';
 import { serverAddress, serverProblem, type ServerConfig, type ServerProtocol } from '../lib/settings';
 import { createStudyServer } from '../lib/studyServer';
+import { CONNECTION_TEST_TIMEOUT_MS } from '../lib/timeouts';
 import { colors, space, type } from '../theme';
 
 interface Props {
@@ -57,7 +58,7 @@ export function ServerScreen({ server, isNew, onSave, onDelete, onBack }: Props)
 
   const test = () =>
     run(async () => {
-      await createStudyServer(current).ping();
+      await createStudyServer(current).ping(CONNECTION_TEST_TIMEOUT_MS);
       setStatus({ ok: true, text: dimse ? 'Connected. The server answered a C-ECHO.' : 'Connected. The server answered a study search.' });
     });
 
@@ -162,8 +163,8 @@ export function ServerScreen({ server, isNew, onSave, onDelete, onBack }: Props)
               />
             </Field>
             <Text style={styles.hint}>
-              Add this device&apos;s AE title on the PACS and allow it to query (C-FIND) and retrieve (C-GET). Images are
-              requested uncompressed, so the PACS must be able to transcode compressed studies.
+              Add this device&apos;s AE title on the PACS and allow it to query (C-FIND) and retrieve (C-GET). Images can
+              arrive uncompressed or compressed (JPEG, JPEG Lossless, JPEG-LS, JPEG 2000, RLE); other formats need the PACS to transcode.
             </Text>
           </>
         ) : (

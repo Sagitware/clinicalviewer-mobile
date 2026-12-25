@@ -4,7 +4,7 @@ Expo SDK 58 app, built and submitted with EAS (Expo Application Services). No lo
 
 - iOS bundle ID: `com.sagitware.clinicalview.mobile`
 - Android package: `com.sagitware.clinicalview.mobile`
-- Current version: `1.0.0` (`app.config.ts`)
+- Current version: `1.2.0` (`app.config.ts`)
 
 > Check current details in the Expo docs before each release: https://docs.expo.dev/submit/introduction/ and https://docs.expo.dev/build/introduction/. Store requirements change often.
 
