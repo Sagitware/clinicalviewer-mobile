@@ -4,10 +4,13 @@
  */
 import { File } from 'expo-file-system';
 import { expandArchives, type NamedBytes } from './archive';
-import dicomParser from 'dicom-parser';
 import type { DicomwebClient, SeriesSummary, StudySummary } from './dicomClient';
 import { Tag, formatDate, formatPersonName, getNumber, getNumbers, getString, type DicomJson } from './dicomJson';
-import { decodeFrame, frameByteLength, type DecodedFrame, type PixelMeta } from './pixels';
+import { canDecode, isCompressed, syntaxName } from './codecs';
+import { encapsulatedFrames, parsePart10 } from './dicomFile';
+import { decodeFrame, frameByteLength, toSpacing, type DecodedFrame, type PixelMeta } from './pixels';
+import { middleIndex } from './thumbnail';
+import type { SliceGeometry } from './volume';
 
 export interface SliceSource {
   readonly count: number;
@@ -15,10 +18,14 @@ export interface SliceSource {
   readonly seriesDescription: string;
   readonly patientName: string;
   readonly studyDate: string;
+  /** Where each slice sits in the patient, in slice order. MPR needs it. */
+  readonly geometry?: SliceGeometry[];
+  /** Which study and series this is, and a stable key per slice, so annotations can be saved and found again. */
+  readonly ids?: SeriesIds;
   load(index: number): Promise<DecodedFrame>;
 }
 
-interface SliceRef {
+export interface SliceRef {
   instanceNumber: number;
   frame: number;
   position?: number[];
@@ -26,7 +33,7 @@ interface SliceRef {
 }
 
 /** Sort along the slice normal when geometry exists, else by instance number. */
-function sortSlices<T extends SliceRef>(refs: T[]): T[] {
+export function sortSlices<T extends SliceRef>(refs: T[]): T[] {
   const o = refs.find((r) => r.orientation?.length === 6)?.orientation;
   const geometric = o && refs.every((r) => r.position?.length === 3);
   if (o && geometric) {
@@ -36,6 +43,18 @@ function sortSlices<T extends SliceRef>(refs: T[]): T[] {
   }
   return [...refs].sort((a, b) => a.instanceNumber - b.instanceNumber || a.frame - b.frame);
 }
+
+export interface SeriesIds {
+  study: string;
+  series: string;
+  /** One per slice, in slice order: the SOP Instance UID and, for multi-frame images, the frame number. */
+  slices: string[];
+}
+
+/** A slice's key: the instance, plus the frame when the instance has more than one. */
+const sliceKey = (sop: string, frame: number, frames: number) => (frames > 1 ? `${sop}#${frame}` : sop);
+
+const geometryOf = (refs: SliceRef[]): SliceGeometry[] => refs.map((r) => ({ position: r.position, orientation: r.orientation }));
 
 /* ---------- Remote (DICOMweb) ---------- */
 
@@ -53,6 +72,7 @@ function metaFromJson(ds: DicomJson): PixelMeta {
     intercept: getNumber(ds, Tag.RescaleIntercept) ?? 0,
     windowCenter: getNumber(ds, Tag.WindowCenter),
     windowWidth: getNumber(ds, Tag.WindowWidth),
+    pixelSpacing: toSpacing(getNumbers(ds, Tag.PixelSpacing)) ?? toSpacing(getNumbers(ds, Tag.ImagerPixelSpacing)),
   };
 }
 
@@ -62,7 +82,7 @@ export async function openRemoteSeries(
   series: SeriesSummary,
 ): Promise<SliceSource> {
   const instances = await client.seriesMetadata(study.studyUID, series.seriesUID);
-  type RemoteRef = SliceRef & { sop: string; meta: PixelMeta };
+  type RemoteRef = SliceRef & { sop: string; meta: PixelMeta; key: string };
   const refs: RemoteRef[] = [];
   for (const ds of instances) {
     const meta = metaFromJson(ds);
@@ -71,6 +91,7 @@ export async function openRemoteSeries(
     for (let f = 1; f <= frames; f++) {
       refs.push({
         sop: getString(ds, Tag.SOPInstanceUID),
+        key: sliceKey(getString(ds, Tag.SOPInstanceUID), f, frames),
         frame: f,
         meta,
         instanceNumber: getNumber(ds, Tag.InstanceNumber) ?? 0,
@@ -88,15 +109,23 @@ export async function openRemoteSeries(
     seriesDescription: series.description,
     patientName: study.patientName,
     studyDate: study.studyDate,
+    geometry: geometryOf(sorted),
+    ids: { study: study.studyUID, series: series.seriesUID, slices: sorted.map((r) => r.key) },
     async load(i) {
       const r = sorted[i];
-      const bytes = await client.frame(study.studyUID, series.seriesUID, r.sop, r.frame);
-      return decodeFrame(bytes, r.meta);
+      const { bytes, syntax } = await client.frame(study.studyUID, series.seriesUID, r.sop, r.frame);
+      return decodeFrame(bytes, { ...r.meta, transferSyntax: syntax });
     },
   };
 }
 
-/* ---------- Local files (Part 10, uncompressed) ---------- */
+/** The image in the middle of a server series, for its thumbnail. */
+export async function remoteMiddleImage(client: DicomwebClient, study: StudySummary, series: SeriesSummary): Promise<DecodedFrame> {
+  const source = await openRemoteSeries(client, study, series);
+  return source.load(middleIndex(source.count));
+}
+
+/* ---------- Local files (Part 10, native or compressed) ---------- */
 
 export interface LocalSeries {
   uid: string;
@@ -127,14 +156,12 @@ export interface LocalImportResult {
   instances?: StoredInstance[];
 }
 
-const LOCAL_SYNTAXES = ['1.2.840.10008.1.2', '1.2.840.10008.1.2.1'];
-
 /** Parses in-memory DICOM Part 10 files (zips already expanded) and groups them by series. */
 export function importDicomBuffers(files: NamedBytes[], initialSkipped: LocalImportResult['skipped'] = []): LocalImportResult {
-  type LocalRef = SliceRef & { bytes: Uint8Array; meta: PixelMeta };
+  type LocalRef = SliceRef & { read: () => Uint8Array; meta: PixelMeta; key: string };
   const groups = new Map<
     string,
-    { description: string; modality: string; patientName: string; studyDate: string; refs: LocalRef[] }
+    { description: string; modality: string; patientName: string; studyDate: string; studyUid: string; refs: LocalRef[] }
   >();
   const skipped: LocalImportResult['skipped'] = [...initialSkipped];
   const instances: StoredInstance[] = [];
@@ -142,15 +169,21 @@ export function importDicomBuffers(files: NamedBytes[], initialSkipped: LocalImp
   for (const file of files) {
     try {
       const bytes = file.bytes;
-      const ds = dicomParser.parseDicom(bytes);
-      const syntax = ds.string('x00020010') ?? '1.2.840.10008.1.2';
+      let ds;
+      try {
+        ds = parsePart10(bytes);
+      } catch {
+        skipped.push({ name: file.name, reason: 'Not a DICOM file' });
+        continue;
+      }
+      const syntax = (ds.string('x00020010') ?? '1.2.840.10008.1.2').trim();
       const pixel = ds.elements.x7fe00010;
       if (!pixel) {
         skipped.push({ name: file.name, reason: 'No image data' });
         continue;
       }
-      if (pixel.encapsulatedPixelData || !LOCAL_SYNTAXES.includes(syntax)) {
-        skipped.push({ name: file.name, reason: `Compressed (${syntax}); load it through the server instead` });
+      if (!canDecode(syntax)) {
+        skipped.push({ name: file.name, reason: `${syntaxName(syntax)} images can't be shown yet` });
         continue;
       }
       const num = (tag: string, fallback: number) => {
@@ -162,6 +195,7 @@ export function importDicomBuffers(files: NamedBytes[], initialSkipped: LocalImp
         return v == null || Number.isNaN(v) ? undefined : v;
       };
       const meta: PixelMeta = {
+        transferSyntax: syntax,
         rows: num('x00280010', 0),
         columns: num('x00280011', 0),
         bitsAllocated: num('x00280100', 16),
@@ -174,6 +208,9 @@ export function importDicomBuffers(files: NamedBytes[], initialSkipped: LocalImp
         intercept: float('x00281052') ?? 0,
         windowCenter: float('x00281050'),
         windowWidth: float('x00281051'),
+        pixelSpacing:
+          toSpacing(ds.string('x00280030')?.split('\\').map(Number)) ??
+          toSpacing(ds.string('x00181164')?.split('\\').map(Number)),
       };
       const frameLen = frameByteLength(meta);
       const frames = Number(ds.intString('x00280008') ?? 1) || 1;
@@ -183,12 +220,14 @@ export function importDicomBuffers(files: NamedBytes[], initialSkipped: LocalImp
         modality: ds.string('x00080060') ?? '',
         patientName: formatPersonName(ds.string('x00100010') ?? ''),
         studyDate: formatDate(ds.string('x00080020') ?? ''),
+        studyUid: ds.string('x0020000d') ?? 'unknown-study',
         refs: [],
       };
       groups.set(uid, group);
       const seriesNumber = ds.intString('x00200011');
+      const sopUid = ds.string('x00080018') ?? `${uid}/${file.name}`;
       instances.push({
-        sopUid: ds.string('x00080018') ?? `${uid}/${file.name}`,
+        sopUid,
         studyUid: ds.string('x0020000d') ?? 'unknown-study',
         seriesUid: uid,
         patientName: group.patientName,
@@ -201,19 +240,27 @@ export function importDicomBuffers(files: NamedBytes[], initialSkipped: LocalImp
         bytes,
       });
       const split = (tag: string) => ds.string(tag)?.split('\\').map(Number);
+      // Deflated files are read from the inflated copy, so offsets come from ds.byteArray.
+      const data = ds.byteArray as Uint8Array;
+      if (!!pixel.encapsulatedPixelData !== isCompressed(syntax)) {
+        throw new Error(`Pixel data doesn't match its transfer syntax (${syntaxName(syntax)}).`);
+      }
+      const readFrame = pixel.encapsulatedPixelData
+        ? encapsulatedFrames(ds, pixel, frames, syntax)
+        : (f: number) => data.subarray(pixel.dataOffset + f * frameLen, pixel.dataOffset + (f + 1) * frameLen);
       for (let f = 0; f < frames; f++) {
-        const start = pixel.dataOffset + f * frameLen;
         group.refs.push({
-          bytes: bytes.subarray(start, start + frameLen),
+          read: () => readFrame(f),
           meta,
+          key: sliceKey(sopUid, f + 1, frames),
           frame: f + 1,
           instanceNumber: Number(ds.intString('x00200013') ?? 0) || 0,
           position: frames === 1 ? split('x00200032') : undefined,
           orientation: split('x00200037'),
         });
       }
-    } catch {
-      skipped.push({ name: file.name, reason: 'Not a DICOM file' });
+    } catch (e) {
+      skipped.push({ name: file.name, reason: e instanceof Error ? e.message : 'Could not read the image' });
     }
   }
 
@@ -230,7 +277,9 @@ export function importDicomBuffers(files: NamedBytes[], initialSkipped: LocalImp
         seriesDescription: g.description,
         patientName: g.patientName,
         studyDate: g.studyDate,
-        load: async (i) => decodeFrame(sorted[i].bytes, sorted[i].meta),
+        geometry: geometryOf(sorted),
+        ids: { study: g.studyUid, series: uid, slices: sorted.map((r) => r.key) },
+        load: async (i) => decodeFrame(sorted[i].read(), sorted[i].meta),
       },
     });
   }

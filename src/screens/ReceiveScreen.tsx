@@ -110,7 +110,7 @@ export function ReceiveScreen({ onBack, onOpenLibrary }: Props) {
           Called AE. For example: storescu {state.address ?? '<device address>'} {port} -aec CLINICALVIEW series-folder
         </Text>
         <Text style={styles.hint}>
-          Uncompressed images (Implicit or Explicit VR Little Endian) are stored in Local studies. The phone and the sender must be
+          Images are stored in Local studies, uncompressed or compressed (JPEG, JPEG Lossless, JPEG-LS, JPEG 2000, RLE). The phone and the sender must be
           on the same network, and the app must stay open: iOS and Android suspend listening in the background. There is no
           authentication or encryption, so use it on trusted networks only.
         </Text>
