@@ -13,6 +13,9 @@ on the phone.
   files, the receiver, DIMSE retrieves, and DICOMweb servers that don't transcode. See
   "Compressed images" below.
 - **Orientation letters** (R/L, A/P, S/I) at each edge of the stack viewer.
+- **Share links:** "From a link" opens Dropbox and Google Drive share links, files and
+  folders, signing in to the service for private ones (previously these failed with HTTP 401
+  or imported a web page).
 - **Saved measurements and annotations:** kept on the device per series and restored the
   next time the series is opened.
 - **Connection test timeout:** Test connection gives up after 10 seconds, for DICOMweb and
@@ -151,6 +154,9 @@ Testing mode and internal Workspace apps don't need it.
    with **Scoped access** and **Full Dropbox** (or **App folder** if you want to limit it
    to one folder).
 2. Under *Permissions*, tick `files.metadata.read` and `files.content.read`, then submit.
+   Also tick `sharing.read` to open **private** Dropbox share links from "From a link"
+   (asked for only when such a link is used; without it, Dropbox shows an invalid-scope
+   error at sign-in for that link, and everything else keeps working).
 3. Under *Settings*, add the redirect URI `clinicalview://oauth/dropbox`.
 4. Put the **App key** in `EXPO_PUBLIC_DROPBOX_APP_KEY`. No secret goes in the app;
    sign-in uses PKCE.
@@ -168,6 +174,22 @@ production status before a wider rollout.
 - Before downloading, the app shows the file count and total size. Imports are capped at
   5,000 files and about 1.2 GB, since everything is held in memory.
 - Downloads run four at a time and can be stopped.
+
+### Importing from a link
+
+"From a link" takes a direct link to a DICOM file or `.zip`, or a share link:
+
+| Link | What happens |
+| --- | --- |
+| Dropbox, anyone with the link | Downloaded directly (`dl=1`); a folder arrives as a zip |
+| Dropbox, only invited people | Signs in to Dropbox, then downloads with your access (needs `sharing.read`, above) |
+| Google Drive file, anyone with the link | Downloaded directly |
+| Google Drive file, restricted | Signs in to Google, then downloads through the Drive API |
+| Google Drive folder | Always signs in to Google (Drive has no public folder download), then imports it like a Connected storage folder |
+| Other sites | Downloaded as is; links that need a sign-in or open a web page are refused with the reason |
+
+Private links need a build with that service's keys (see above); Expo Go can only open
+public links. Google Docs, Sheets and Slides links are refused. The same 1 GB limit applies.
 
 Google Drive and Dropbox also appear inside the system file picker ("Files on this
 device") when their apps are installed. That path needs no keys but can't pick folders.

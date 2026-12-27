@@ -3,6 +3,8 @@ export interface CloudEntry {
   name: string;
   kind: 'folder' | 'file';
   size?: number;
+  /** Google Drive: needed for some files opened from a shared link (from its resourcekey parameter). */
+  resourceKey?: string;
 }
 
 export interface CloudProvider {

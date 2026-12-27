@@ -59,7 +59,10 @@ export function ImportScreen({ onBack, onPickDevice, onOpenCloud, onImportUrl }:
             <Text style={styles.urlBtnText}>Download</Text>
           </Pressable>
         </View>
-        <Text style={styles.detail}>Direct link to a DICOM file or .zip archive.</Text>
+        <Text style={styles.detail}>
+          A DICOM file or .zip, or a Dropbox or Google Drive share link (file or folder). Private links ask you to sign in to
+          that service.
+        </Text>
         <Text style={styles.section}>Connected storage</Text>
         {PROVIDERS.map((p) => (
           <Row

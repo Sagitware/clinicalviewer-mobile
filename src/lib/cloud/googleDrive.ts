@@ -108,11 +108,29 @@ class GoogleDriveProvider implements CloudProvider {
   }
 
   async download(file: CloudEntry, signal?: AbortSignal): Promise<Uint8Array> {
-    const res = await this.request(`${API}/files/${file.id}?alt=media&supportsAllDrives=true`, signal);
+    const res = await this.request(`${API}/files/${file.id}?alt=media&supportsAllDrives=true`, signal, file);
     return new Uint8Array(await res.arrayBuffer());
   }
 
-  private async request(url: string, signal?: AbortSignal) {
+  /** A file or folder by id, for shared links. Works for anything the signed-in account can open. */
+  async entry(id: string, resourceKey?: string): Promise<CloudEntry> {
+    const ref = { id, resourceKey };
+    const res = await this.request(`${API}/files/${id}?fields=id,name,mimeType,size&supportsAllDrives=true`, undefined, ref);
+    const f = (await res.json()) as DriveFile;
+    if (f.mimeType === FOLDER) return { id: f.id, name: f.name, kind: 'folder', resourceKey };
+    if (f.mimeType.startsWith('application/vnd.google-apps.')) {
+      throw new Error(`"${f.name}" is a Google Docs file, not a DICOM file or zip.`);
+    }
+    return { id: f.id, name: f.name, kind: 'file', size: f.size ? Number(f.size) : undefined, resourceKey };
+  }
+
+  /** Signs in, silently if a previous session can be restored. */
+  async ensureSignedIn(): Promise<void> {
+    if (this.email || (await this.restore())) return;
+    await this.signIn();
+  }
+
+  private async request(url: string, signal?: AbortSignal, ref?: { id: string; resourceKey?: string }) {
     this.setup();
     let token: string;
     try {
@@ -121,11 +139,16 @@ class GoogleDriveProvider implements CloudProvider {
       this.email = null;
       throw new AuthExpiredError(this.label);
     }
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal });
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+    if (ref?.resourceKey) headers['X-Goog-Drive-Resource-Keys'] = `${ref.id}/${ref.resourceKey}`;
+    const res = await fetch(url, { headers, signal });
     if (res.status === 401) {
       await google().clearCachedAccessToken(token).catch(() => null);
       this.email = null;
       throw new AuthExpiredError(this.label);
+    }
+    if (res.status === 403 || res.status === 404) {
+      throw new Error(`${this.email ?? 'This Google account'} can't open this file. Ask the owner to share it with you, or to allow anyone with the link.`);
     }
     if (!res.ok) throw new Error(`Google Drive returned ${res.status}.`);
     return res;

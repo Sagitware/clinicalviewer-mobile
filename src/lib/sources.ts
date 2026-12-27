@@ -4,6 +4,7 @@
  */
 import { File } from 'expo-file-system';
 import { expandArchives, type NamedBytes } from './archive';
+import { downloadLink } from './cloud/sharedLinks';
 import type { DicomwebClient, SeriesSummary, StudySummary } from './dicomClient';
 import { Tag, formatDate, formatPersonName, getNumber, getNumbers, getString, type DicomJson } from './dicomJson';
 import { canDecode, isCompressed, syntaxName } from './codecs';
@@ -306,9 +307,10 @@ export function importBytes(items: NamedBytes[], skipped: LocalImportResult['ski
   return importDicomBuffers(files, [...skipped, ...errors]);
 }
 
-const MAX_URL_BYTES = 1024 * 1024 * 1024;
-
-/** Downloads a DICOM file or .zip from a direct http(s) link and imports it. */
+/**
+ * Downloads a DICOM file or .zip from a link and imports it. Dropbox and Google Drive share links
+ * work too, including private ones and folders, after signing in to that service.
+ */
 export async function importFromUrl(rawUrl: string): Promise<LocalImportResult> {
   let url: URL;
   try {
@@ -317,11 +319,6 @@ export async function importFromUrl(rawUrl: string): Promise<LocalImportResult> 
     throw new Error('Enter a valid link starting with http:// or https://');
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Only http:// and https:// links are supported.');
-  const res = await fetch(url.toString());
-  if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}).`);
-  const length = Number(res.headers.get('content-length') ?? 0);
-  if (length > MAX_URL_BYTES) throw new Error('The file is larger than 1 GB.');
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  const last = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() ?? '');
-  return importBytes([{ name: last || 'download', bytes }]);
+  const { items, failed } = await downloadLink(url);
+  return importBytes(items, failed);
 }
